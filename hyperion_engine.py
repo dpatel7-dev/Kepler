@@ -11,6 +11,7 @@ Everything else (softmax, the optimizer, the game or the map) stays on the compu
 
     y = eng.mm(x, w)               # float in, float out: x and w go to int8, Hyperion multiplies, back to float
     c = eng.mm_int(a8, b8)         # int8 in, int32 out (or int8, with shift=): exactly the chip's answer
+    y = eng.mm_q(x, w8, ws)        # float in, against weights already in int8 (an exported model)
 
 "numpy", "fake" and "board" give the same numbers, bit for bit (the tests check it), so a model trained
 with "numpy" here runs the same on the board, and a run can move between them.
@@ -20,7 +21,7 @@ The way to int8: each row of the left side and each column of the right side get
 works on the chip unchanged: Hyperion only ever sees int8. Gradients round "stochastically" (up or down
 at random, in proportion), so small updates don't all round to nothing.
 
-This file is the same in Kepler, Hermes and Orion: change it in all three.
+This file is the same in Kepler, Hermes, Orion, Phaethon and hyperion-model-training: change it in all of them.
 """
 import math
 import os
@@ -111,7 +112,8 @@ class Engine:
             got = self.board.matmul(a.tolist(), b.tolist(), relu, shift)
             out = np.array(got, dtype=np.int8 if shift is not None else np.int64).reshape(M, N)
         else:
-            out = post(a.astype(np.int64) @ b.astype(np.int64), relu, shift)
+            # in float64 the sums are exact (each is under 2^53 for any K up to 500 billion), and fast (BLAS)
+            out = post(np.rint(a.astype(np.float64) @ b.astype(np.float64)).astype(np.int64), relu, shift)
         self.seconds += time.time() - t0
         return out
 
@@ -136,6 +138,19 @@ class Engine:
         qa, sa = quantize(x, axis=1, stochastic=grad, rng=self.rng)
         qb, sb = quantize(w, axis=0, stochastic=grad, rng=self.rng)
         return (self.mm_int(qa, qb).astype(np.float32) * sa * sb).astype(np.float32)
+
+    # ── a layer whose weights are already int8 (a model trained for Hyperion and exported) ──
+    def mm_q(self, x, w8, ws, grad=False):
+        """x (float, M x K) @ an int8 weight matrix w8 (K x N) with a scale per column ws (N): x goes to int8 a row
+        at a time, Hyperion multiplies, and the row and column scales bring it back. Exactly what training on a
+        GPU with hyperion_quant simulated, so an exported model gives the same answers here as it did there."""
+        x = np.asarray(x, dtype=np.float32)
+        if self.backend == 'float':
+            return x @ (w8.astype(np.float32) * ws)
+        lead = x.shape[:-1]
+        x2 = x.reshape(-1, x.shape[-1])
+        qa, sa = quantize(x2, axis=1, stochastic=grad, rng=self.rng)
+        return (self.mm_int(qa, w8).astype(np.float32) * sa * np.asarray(ws, dtype=np.float32)).reshape(lead + (w8.shape[1],))
 
     # ── how it went ──
     def arty_seconds(self):
