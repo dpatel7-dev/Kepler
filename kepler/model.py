@@ -14,6 +14,7 @@ import numpy as np
 from .tasks import CHARS
 
 DEFAULT = {'vocab': len(CHARS), 'ctx': 32, 'dim': 64, 'heads': 4, 'layers': 2, 'ff': 128}
+MATRICES = ('qkv', 'o', 'up', 'down')        # each layer's; plus 'head'
 
 
 class Kepler:
@@ -34,6 +35,13 @@ class Kepler:
             p['%d.up' % i] = r.normal(0, np.sqrt(2 / d), (d, f))
             p['%d.down' % i] = r.normal(0, out_std, (f, d))
         self.p = {k: v.astype(np.float32) for k, v in p.items()}
+        self.q = {}          # weights already in int8 (from an export): name -> (int8 matrix, scale per column)
+        self.adapter = None  # a small add-on learned on Hyperion for one person's data: {'A': dim x r, 'B': r x vocab}
+
+    def _mm(self, eng, x, name):
+        if name in self.q:
+            return eng.mm_q(x, *self.q[name])
+        return eng.mm(x, self.p[name])
 
     def count(self):
         return sum(v.size for v in self.p.values())
@@ -50,21 +58,23 @@ class Kepler:
         mask = np.triu(np.full((T, T), -1e9, dtype=np.float32), 1)     # a letter only sees the ones before it
         for i in range(c['layers']):
             h, r1 = rmsnorm(x, p['%d.n1' % i])
-            qkv = eng.mm(h.reshape(B * T, d), p['%d.qkv' % i]).reshape(B, T, 3, H, dh)
+            qkv = self._mm(eng, h.reshape(B * T, d), '%d.qkv' % i).reshape(B, T, 3, H, dh)
             q, k, v = (qkv[:, :, j].transpose(0, 2, 1, 3) for j in range(3))     # B x H x T x dh each
             s = eng.mm(q, k.transpose(0, 1, 3, 2)) / np.sqrt(dh) + mask
             a = softmax(s)
             o = eng.mm(a, v).transpose(0, 2, 1, 3).reshape(B * T, d)
-            x2 = x + eng.mm(o, p['%d.o' % i]).reshape(B, T, d)
+            x2 = x + self._mm(eng, o, '%d.o' % i).reshape(B, T, d)
             h2, r2 = rmsnorm(x2, p['%d.n2' % i])
-            u = eng.mm(h2.reshape(B * T, d), p['%d.up' % i])
+            u = self._mm(eng, h2.reshape(B * T, d), '%d.up' % i)
             g = np.maximum(u, 0)
-            x3 = x2 + eng.mm(g, p['%d.down' % i]).reshape(B, T, d)
+            x3 = x2 + self._mm(eng, g, '%d.down' % i).reshape(B, T, d)
             if keep:
                 cache[i] = (x, h, r1, q, k, v, a, o, x2, h2, r2, u, g)
             x = x3
         hf, rf = rmsnorm(x, p['norm'])
-        logits = eng.mm(hf.reshape(B * T, d), p['head']).reshape(B, T, -1)
+        logits = self._mm(eng, hf.reshape(B * T, d), 'head').reshape(B, T, -1)
+        if self.adapter is not None:
+            logits = logits + adapt(eng, self.adapter, hf.reshape(B * T, d)).reshape(B, T, -1)
         if keep:
             cache['final'] = (x, hf, rf)
         return (logits, cache) if keep else logits
@@ -125,10 +135,18 @@ class Kepler:
         return gr
 
     # ── answering ────────────────────────────────────────────────────────────────────────────────────
-    def answer(self, eng, questions, most=12):
-        """Greedy answers to a list of questions (each without its colon)."""
+    def features(self, eng, ids):
+        """The last hidden state at every letter (B x T x dim), and the scores from it (B x T x vocab):
+        what a specialization on Hyperion learns from, worked out once."""
+        logits, cache = self.forward(eng, ids, keep=True)
+        return cache['final'][1], logits
+
+    def answer(self, eng, questions, most=12, temp=0.0, rng=None):
+        """Answers to a list of questions: the likeliest letter each time (temp=0), or picked at random in
+        proportion (temp > 0, for more than one try)."""
         from .tasks import encode, decode, END, PAD, SEP
         ctx = self.cfg['ctx']
+        rng = rng or np.random.default_rng()
         rows = [encode(q)[-(ctx - most - 1):] + [SEP] for q in questions]
         out = [[] for _ in rows]
         done = [False] * len(rows)
@@ -141,7 +159,12 @@ class Kepler:
             for j, r in enumerate(rows):
                 if done[j]:
                     continue
-                nxt = int(np.argmax(logits[j, len(r) - 1]))
+                row = logits[j, len(r) - 1]
+                if temp > 0:
+                    pr = np.exp((row - row.max()) / temp)
+                    nxt = int(rng.choice(len(row), p=pr / pr.sum()))
+                else:
+                    nxt = int(np.argmax(row))
                 if nxt == END or len(r) >= ctx:
                     done[j] = True
                     continue
@@ -157,10 +180,34 @@ class Kepler:
 
     @classmethod
     def load(cls, path):
+        """A model saved here (float weights), or exported by hyperion-model-training (int8 weights with a
+        scale per column: name and name.s), which then runs on Hyperion exactly as it was trained."""
         z = np.load(path, allow_pickle=False)
         m = cls(json.loads(str(z['__cfg__'])))
-        m.p = {k: z[k].astype(np.float32) for k in m.p}
-        return m, json.loads(str(z['__extra__']))
+        for k in m.p:
+            w = z[k]
+            if w.dtype == np.int8 and k + '.s' in z.files:
+                m.q[k] = (w, z[k + '.s'].astype(np.float32))
+                m.p[k] = (w.astype(np.float32) * z[k + '.s']).astype(np.float32)
+            else:
+                m.p[k] = w.astype(np.float32)
+        return m, json.loads(str(z['__extra__'])) if '__extra__' in z.files else {}
+
+
+# ── the add-on learned on Hyperion ──────────────────────────────────────────────────────────────────
+
+def adapt(eng, ad, h, keep=False):
+    """The add-on's scores: relu(h A) B. Small (rank r), so it trains on the Arty in minutes, on top of
+    a model that stays exactly as it was trained."""
+    pre = eng.mm(h, ad['A'])
+    mid = np.maximum(pre, 0)
+    out = eng.mm(mid, ad['B'])
+    return (out, pre, mid) if keep else out
+
+
+def new_adapter(dim, vocab, r=16, seed=0):
+    g = np.random.default_rng(seed)
+    return {'A': g.normal(0, 1 / np.sqrt(dim), (dim, r)).astype(np.float32), 'B': np.zeros((r, vocab), np.float32)}
 
 
 # ── the pieces that stay on the computer ────────────────────────────────────────────────────────────

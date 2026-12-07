@@ -1,1 +1,1 @@
-{"ctx": 32, "dim": 64, "heads": 4, "layers": 2, "ff": 128}
+{"ctx": 288, "dim": 128, "heads": 4, "layers": 4, "ff": 512}

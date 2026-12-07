@@ -21,7 +21,8 @@ class Problems(unittest.TestCase):
             for level in (1, 2, 3):
                 q, a = tasks.problem(rng, level)
                 ids = tasks.encode(tasks.line(q, a))
-                self.assertEqual(tasks.decode(ids), q + ':' + a + '|')
+                self.assertEqual(tasks.decode(ids), q + a)
+                self.assertEqual((ids.index(tasks.SEP), ids[-1]), (len(q), tasks.END))
                 if '+' in q and ',' not in q:
                     x, y = q.split('+')
                     self.assertEqual(int(a), int(x) + int(y))
@@ -37,10 +38,9 @@ class Problems(unittest.TestCase):
     def test_the_answer_is_what_is_learned(self):
         x, y, m = tasks.batch(tasks.rng(1), 4, 24, 1)
         for i in range(4):
-            got = tasks.decode([int(t) for t, k in zip(y[i], m[i]) if k])
-            self.assertTrue(got.endswith('|'), got)
-            full = tasks.decode(x[i]) + tasks.decode([y[i][int(m[i].nonzero()[0][-1])]])
-            self.assertIn(':' + got, full)
+            learned = [int(t) for t, k in zip(y[i], m[i]) if k]
+            self.assertEqual(learned[-1], tasks.END)
+            self.assertTrue(tasks.decode(x[i]).endswith(tasks.decode(learned)))
 
 
 class Gradients(unittest.TestCase):
