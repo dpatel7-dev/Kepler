@@ -70,8 +70,62 @@ through gradients, so the weights it ends with are the ones the chip will use.
 
 Kepler itself never changes, and only the add-on is saved (`runs/kepler/NAME-addon.npz`).
 
+## The quant (`kepler/market.py`, `kepler/trader.py`, `trade.py`)
+
+**What it reads each day** (16 numbers, from that day's close and earlier only; 200 days of history first;
+each clipped to ±4). "Normal movement" is the 20-day volatility of daily log returns (v20).
+
+| # | Number | # | Number |
+|---|---|---|---|
+| 0 | the day's log return / v20 | 8 | ln(v20·√252 / 0.2) |
+| 1 | 5-day log return / (v20·√5) | 9 | ln(v20 / 100-day volatility) |
+| 2 | 20-day log return / (v20·√20) | 10 | ln(close / 200-day highest close) / (v20·√60) |
+| 3 | 60-day log return / (v20·√60) | 11 | 14-day RSI as (up − down) / (up + down), −1 to 1 |
+| 4 | log return from 200 to 20 days ago / (v20·√180) | 12 | place in the 20-day range of closes, −1 to 1 |
+| 5 | ln(close / 20-day average) / (v20·√10) | 13 | ln(volume / 20-day average volume) (0 without volume) |
+| 6 | ln(close / 50-day average) / (v20·√25) | 14 | ln(max(high, close) / min(low, close)) / v20 − 1.5 (0 without high and low) |
+| 7 | ln(close / 200-day average) / (v20·√100) | 15 | 1 |
+
+**The network:** 16 → 32 (ReLU) → [32 + the 16] → one score per choice: 16·32 + 48·3 = **656 weights**
+(the choices out, half, all in), or 16·32 + 48·5 = 752 with `--short` (all short, half short, out, half,
+all in). It starts with the all-in score's weight on the constant 1 at 0.4, so it starts out mostly holding.
+On Hyperion: two multiplies for any number of days and markets at once (int8, per-row and per-column scales).
+
+**Deciding:** it holds the choice with the best score, but only moves off what it holds when the new score is
+more than 0.1 higher. It decides at a day's close and holds until the next close.
+
+**Money:** each trade costs 0.05% of what's traded. A day's return is held × the market's return, less 0.05% ×
+how much the holding changed. Score = 252 × the mean of ln(1 + daily return), less 0.15 × the worst drop
+(peak to trough).
+
+**Learning** (evolution strategies, forward passes only): pairs of random nudges, ranked, Adam (β 0.9,
+0.999). While learning it holds the smooth mixture softmax(scores / 0.5) · choices, so every nudge changes
+the result a little; it's judged and saved by the real decisions (best score, with the 0.1 rule).
+
+| | The base (`trade.py base`) | Specialising (`trade.py learn`) |
+|---|---|---|
+| Markets | 240 made-up ones, 500 traded days each (+200 warm-up); 48 others to check on | yours: first 60% to learn, next 20% to choose, last 20% to test once |
+| Each generation | 24 markets; 12 pairs; σ 0.04; learning rate 0.01 | 16 stretches of up to 250 days (4 with `--backend board`); 8 pairs; σ 0.03; learning rate 0.005; less 2.0 × mean((w − base)²) |
+| Generations | 300; checked every 10, the best saved | 150; checked every 5 on the choosing days, the best kept |
+| Measured | 47 s on an ordinary CPU; on the 48 check markets **+11.2% a year, worst drop 14%** (buying and holding: +8.3%, 26%). 57 G multiply-adds (about 42 h on the Arty, so it's done with Hyperion's maths on the computer) | the example: 5 s; 6.3 G multiply-adds with 16 stretches (about 4.6 h on the Arty; a bit over an hour with the board's 4) |
+
+**Made-up markets:** five moods, each with a drift a year, a volatility a year and how long it tends to last:
+calm (+8%, 12%, 250 days), rising (+30%, 16%, 120), choppy (0%, 20%, 90, pulled 4% a day back to where it
+started), falling (−30%, 30%, 80), crashing (−180%, 65%, 15). Moods change at random to likely next ones.
+Volatility clusters (0.94 of yesterday's level plus 0.06 of today's surprise), and moves are fat-tailed
+(Student's t, 5 degrees of freedom). The base learns how these moods look. Real markets have no such tidy
+moods, which is why only the specialised test on your own unseen days counts.
+
+**The pretend account** (`trade.py paper`): Python's exact decimals. Prices to 4 places, money to the cent
+(rounded half up). Whole shares (`--fractional`: to 0.0001), never spending more than the cash. A fee of 0.05%
+of each trade, and one trade a day at most, at that day's close. Saved in `runs/kepler/paper-NAME.json`
+(every trade).
+
 ## Files (never committed)
 
 - `runs/kepler/best.npz`, `last.npz` (+ optimiser state): float32 weights, `__cfg__`, `__extra__`
 - `runs/kepler/kepler.hyp.npz`: from `hyperion-model-training` (copy it to `best.npz`)
 - `runs/kepler/NAME-addon.npz`: `A`, `B`
+- `runs/kepler/trader-base.npz` (and `-short`), `trader-NAME.npz`: `w1`, `w2`, `choices`, `__extra__` (the test's
+  results); `trader-base-last.npz`: the learning state, for `--resume`
+- `runs/kepler/NAME-test.csv`, `paper-NAME.json`
