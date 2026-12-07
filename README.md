@@ -1,8 +1,14 @@
 # Kepler
 
-Kepler is Hyperion's model for **numbers you can trust**: money questions, questions about a table of yours (a
-CSV), and a company's books. It's a small transformer (the same kind of model as GPT-2, much smaller), and it
-answers by **writing a short program**, which a calculator then runs exactly:
+Kepler is Hyperion's numbers model, and it has two halves:
+
+- **The calculator half** answers money questions, questions about a table of yours (a CSV) and questions
+  about a company's books, exactly. It's a small transformer (the same kind of model as GPT-2, much
+  smaller), and it answers by **writing a short program**, which a calculator then runs exactly.
+- **The quant half** makes decisions from numbers that change over time. You train it on one market of
+  your own (its daily prices), and it becomes a **trading bot** for that market. Every day after the close,
+  it says how much to hold (nothing, half or all in) and why. It's honest about whether that would have
+  beaten simply buying and holding. See [Kepler the quant](#kepler-the-quant-a-trading-bot-you-train).
 
 ```
 "Dinner was $84.50 plus an 18% tip, split 3 ways. How much each?"
@@ -30,7 +36,7 @@ examples/ledger.csv: "We have $853000 in the bank. At 2025's average monthly cos
 - **It learns your table on your desk.** `specialize.py` teaches it your column names and values, on Hyperion,
   without changing Kepler itself (a small add-on), and your data never leaves your computer.
 
-## Its jobs
+## The calculator half: its jobs
 
 | Job | Questions like |
 |---|---|
@@ -38,7 +44,7 @@ examples/ledger.csv: "We have $853000 in the bank. At 2025's average monthly cos
 | `tables` | totals, averages, counts, biggest and smallest, by a column, top 3, per month, share of the total, with conditions (`region=west, amount>500`) |
 | `company` | profit, margin, growth year on year, average monthly cost, runway, revenue by team, the costliest team, monthly revenue, a team's spend in a month |
 
-## Step by step
+## Step by step: the calculator half
 
 You need Python 3.9 or newer, and numpy (pandas too, if you have big CSVs: it reads them faster).
 
@@ -84,6 +90,83 @@ You need Python 3.9 or newer, and numpy (pandas too, if you have big CSVs: it re
    print(calc.show(calc.run('sum(amount | region=west) per month', t)))
    ```
 
+## Kepler the quant: a trading bot you train
+
+Every day, at the close, Kepler reads 16 numbers about the market. They cover how it moved over the last
+day, week, month, quarter and year, where it is against its 20, 50 and 200-day averages, how wild it is,
+how far below its high it is, and so on. From those it chooses what to hold until the next close: **out**,
+**half in** or **all in** (with `--short`, it can also bet half or all on a fall). It only changes what it
+holds when it's clearly sure, so it doesn't trade back and forth every day.
+
+It learns in two steps, like every Hyperion model:
+
+1. **The base** learns on thousands of **made-up markets** that change their mood now and then: calm,
+   rising, choppy, falling, crashing. It learns what each mood looks like from the inside, and when it pays
+   to step aside. This takes about a minute on any computer.
+2. **Specialising** teaches it your market. It learns from the first 60% of your prices, chooses its best
+   version on the next 20%, and is then **tested once on the last 20%, days it never learned from**. That
+   last part is the only number worth believing, so it says plainly whether Kepler beat buying and holding
+   there. Every multiply can happen on the Arty (`--backend board`).
+
+**Be careful with it.** It's not financial advice, and it only trades pretend money. Real markets are much
+harder than made-up ones. Most strategies that look good on past prices don't beat buying and holding on
+future ones, especially after costs. That's why the test only counts unseen days, and why there's a
+pretend-money account to watch it for a few months before you'd trust it with anything.
+
+### Step by step
+
+1. **Make the base** (once, about a minute):
+   ```
+   python3 trade.py base
+   ```
+   It prints how it's doing on 48 made-up markets it doesn't learn from, against buying and holding.
+2. **Get your market's prices** as a CSV: a date column and a close column, one row a day. Open, high,
+   low and volume are used if they're there. Most sites that show a stock's or a fund's history let you
+   download exactly this (look for "historical data" and "download"); "Adj Close" is used if it's there.
+   Get as many years as you can: at least 3. `examples/prices.csv` is a **made-up** market, to try it on.
+3. **Specialise on it:**
+   ```
+   python3 trade.py learn examples/prices.csv
+   python3 trade.py learn examples/prices.csv --backend board      (every multiply on the Arty: a bit over an hour)
+   ```
+   At the end you get the test, on days it never learned from:
+   ```
+                          Kepler   buy and hold
+     total                +28.0%         +41.1%
+     a year               +27.0%         +39.6%
+     worst drop           -17.3%         -14.3%
+     Sharpe                 1.54           1.88
+     trades                   21              1
+     in the market           73%           100%
+   On those days it did WORSE than buying and holding. Don't use it on this market: what it learned didn't
+   carry over to new days.
+   ```
+   (That's a real run on the example, and an honest answer. On another market, or with more years, it can
+   come out the other way.)
+4. **Ask what it would do now:**
+   ```
+   python3 trade.py today examples/prices.csv
+   ```
+   ```
+   prices, after the close on 2025-10-01 (248.16): Kepler would be ALL IN.
+     It has been all in since 2025-09-12.
+     What pushed it that way, more than towards out (in cash):
+       how wild it is               -0.26
+       against the 50-day average   +2.10
+       against the 20-day average   +1.26
+   ```
+   With `--json` it prints the same as JSON, for another program (like Sentinel) to read.
+5. **Paper trade it.** This is a pretend account that follows Kepler, with exact money (whole shares, a
+   0.05% fee on each trade, to the cent):
+   ```
+   python3 trade.py paper examples/prices.csv --cash 10000
+   ```
+   Each day, add the new day's prices to the CSV and run it again. It trades that day and shows the
+   account against buying and holding since it started.
+6. **Try it on a market it never saw:** `python3 trade.py test other.csv --model runs/kepler/trader-prices.npz`.
+   `python3 trade.py test` also writes the test day by day (`runs/kepler/NAME-test.csv`), so you can ask
+   the calculator half about it: `python3 ask.py --csv runs/kepler/NAME-test.csv "What was the max kepler?"`.
+
 ## The calculator's language
 
 ```
@@ -117,8 +200,11 @@ is why the base is trained on a GPU and only the small add-on is trained on the 
 - `kepler/tasks.py`: turning questions and programs into Kepler's letters (and the warm-up maths)
 - `kepler/model.py`: the transformer, forwards and backwards, by hand; int8 weights; the add-on
 - `kepler/solve.py`: asking (several tries, keeping the first program that runs) and specialising
+- `kepler/market.py`: price histories (from a CSV, or made up) and the 16 numbers a day
+- `kepler/trader.py`: the trader network, deciding, backtesting, scoring, and learning (evolution strategies)
+- `trade.py`: the quant: `base`, `learn`, `test`, `today`, `paper`
 - `train.py`, `ask.py`, `specialize.py`
-- `examples/`: a year of sales and two years of a company's books, to try
+- `examples/`: a year of sales, two years of a company's books, and a made-up market's prices, to try
 - `configs/`: sizes (every size a multiple of 16, to fill Hyperion's 16 × 16 tiles)
 - `SPEC.md`: the exact sizes, numbers and costs
 - `hyperion_engine.py`: where the multiplies go (the same file is in Hermes, Orion and Phaethon)
