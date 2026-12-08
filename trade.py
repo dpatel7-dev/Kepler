@@ -302,6 +302,28 @@ def cmd_today(a, eng):
           % (pct(extra.get('test', {}).get('total', 0)), pct(extra.get('hold_test', {}).get('total', 0))))
 
 
+# ── several markets, one account (Kepler-Nyx's add-on) ───────────────────────────────────────────────
+def cmd_portfolio(a, eng):
+    from kepler.portfolio import run as run_portfolio
+    ms = [market.read(p) for p in a.prices]
+    path = a.model or os.path.join(RUNS, 'trader-base%s.npz' % ('-short' if a.short else ''))
+    if not os.path.exists(path):
+        raise SystemExit('There\'s no trader yet: python3 trade.py base (or put trader-base.npz from RunPod in %s).' % RUNS)
+    t = Trader.load(path)[0]
+    r = run_portfolio(t, eng, ms)
+    acct, even = r['account'].summary(), r['even_hold'].summary()
+    if a.json:
+        print(json.dumps({'account': acct, 'even_hold': even, 'each': r['each'], 'date': str(r['days'][-1]) if r['days'] else None}))
+        return
+    print('%d markets, one account, %d days (%s to %s), with %s:' % (len(ms), acct['days'], r['days'][0], r['days'][-1], os.path.basename(path)))
+    print('  Kepler                              %s' % show('', r['account'].daily).strip())
+    print('  the same, evenly, bought and held:  %s' % show('', r['even_hold'].daily).strip())
+    print('  Now (after the last close):')
+    for e in r['each']:
+        print('    %-24s %3.0f%% of the account, holding %s' % (e['name'][:24], 100 * e['share_now'], words(e['holds_now']).lower()))
+    print('(Not financial advice. The share of each market follows how calm it has been; Kepler decides in or out.)')
+
+
 # ── a pretend-money account ──────────────────────────────────────────────────────────────────────────────
 CENT = Decimal('0.01')
 
@@ -393,10 +415,16 @@ def main(argv=None):
             x.add_argument('--cash', default='10000', help='what the account starts with (default $10000)')
             x.add_argument('--account', help='the account file (default runs/kepler/paper-NAME.json)')
             x.add_argument('--fractional', action='store_true', help='allow parts of shares')
+    pf = hyperion_engine.add_args(sub.add_parser('portfolio', help='several markets from one account (a share each, by how calm it is)'))
+    pf.add_argument('prices', nargs='+', help='two or more price CSVs')
+    pf.add_argument('--model', help='which trader (default: the base)')
+    pf.add_argument('--short', action='store_true', help='the base that can bet on falls too')
+    pf.add_argument('--json', action='store_true')
     a = ap.parse_args(argv)
     eng = hyperion_engine.from_args(a, seed=getattr(a, 'seed', 0))
     try:
-        {'base': cmd_base, 'learn': cmd_learn, 'test': cmd_test, 'today': cmd_today, 'paper': cmd_paper}[a.cmd](a, eng)
+        {'base': cmd_base, 'learn': cmd_learn, 'test': cmd_test, 'today': cmd_today, 'paper': cmd_paper,
+         'portfolio': cmd_portfolio}[a.cmd](a, eng)
     except ValueError as e:
         raise SystemExit(str(e))
     finally:

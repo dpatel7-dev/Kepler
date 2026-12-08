@@ -166,6 +166,24 @@ pretend-money account to watch it for a few months before you'd trust it with an
 6. **Try it on a market it never saw:** `python3 trade.py test other.csv --model runs/kepler/trader-prices.npz`.
    `python3 trade.py test` also writes the test day by day (`runs/kepler/NAME-test.csv`), so you can ask
    the calculator half about it: `python3 ask.py --csv runs/kepler/NAME-test.csv "What was the max kepler?"`.
+7. **Several markets, one account** (new in Kepler-Nyx). Give it two or more price CSVs:
+   ```
+   python3 trade.py portfolio fund1.csv fund2.csv fund3.csv
+   ```
+   ```
+   3 markets, one account, 599 days (2020-10-09 to 2023-01-25), with trader-base.npz:
+     Kepler                              +4.6% a year, worst drop 10%
+     the same, evenly, bought and held:  +4.6% a year, worst drop 10%
+     Now (after the last close):
+       fund1                     34% of the account, holding all in
+       fund2                     34% of the account, holding all in
+       fund3                     32% of the account, holding all in
+   ```
+   It only uses the days every market has. Each market gets a share of the account: calmer markets get
+   more, wilder ones less (by how much they moved over the last 60 days). It only moves money between them
+   when a share is more than 5% off, so it doesn't pay fees every day. Inside each share, Kepler decides
+   out, half in or all in, the same as for one market. Use `--model` for a trader you specialised, and
+   `--json` for another program to read.
 
 ## The calculator's language
 
