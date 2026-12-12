@@ -153,6 +153,13 @@ class TestCommand(unittest.TestCase):
         self.assertLessEqual(Decimal(acc['shares']) * price, Decimal('5000'))
         self.assertIn('Nothing new', self.say('paper', 'acme.csv'))
 
+    def test_testing_a_downloaded_trader_with_no_runs_folder_yet(self):
+        os.makedirs('downloads')
+        Trader(seed=3).save('downloads/trader-base.npz', {'kind': 'base'})
+        self.assertFalse(os.path.exists('runs'))
+        self.assertIn('never learned from', self.say('test', 'acme.csv', '--model', 'downloads/trader-base.npz'))
+        self.assertTrue(os.path.exists('runs/kepler/acme-test.csv'))
+
 
 if __name__ == '__main__':
     unittest.main()

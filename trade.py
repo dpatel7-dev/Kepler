@@ -243,6 +243,7 @@ def cmd_test(a, eng):
     table(mine, hold, title)
     verdict(mine, hold)
     out = os.path.join(RUNS, '%s-test.csv' % p.name)
+    os.makedirs(RUNS, exist_ok=True)              # (a trader from elsewhere, e.g. --model a downloaded one: no runs/ yet)
     with open(out, 'w') as fh:
         fh.write('date,close,held,kepler,buy_and_hold\n')
         for i in range(mine.days):
